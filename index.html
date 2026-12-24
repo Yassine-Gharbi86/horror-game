@@ -791,6 +791,7 @@ function startMusic() {
     .catch(() => console.warn('music_ambiance.mp3 did not load'));
   [1, 2].forEach((n, i) => loadSound(`zombiesound${n}.mp3`).then((b) => { zombieSounds[i] = b; })
     .catch(() => console.warn(`zombiesound${n}.mp3 did not load`)));
+  loadSound('scondmonster.mp3').then((b) => { grabSound = b; }).catch(() => console.warn('scondmonster.mp3 did not load'));
   loadSound('wolf_howl.mp3').then((b) => { wolfSound = b; }).catch(() => console.warn('wolf_howl.mp3 did not load'));
 }
 
@@ -802,6 +803,100 @@ function howl(dt) {
   play(wolfSound, 0.3 + Math.random() * 0.3, false, Math.random() * 1.6 - 0.8);
   howlIn = 15 + Math.random() * 25;
 }
+// ---------- The grabber ----------
+let grabSound, punchIn = 0;
+
+function createCrawler() {
+  const g = new THREE.Group(), body = new THREE.Group();
+  g.add(body);
+  const skin = fur('#8fa07a');
+  blob(body, 0.45, '#8fa07a', 0, 0.75, 0.15, 0.8, 0.6, 1.3, skin);
+  for (let i = 0; i < 6; i++) mesh(new THREE.ConeGeometry(0.06, 0.3, 5), '#d8d2b0', 0, 1.05, -0.15 + i * 0.13, body);
+  const head = new THREE.Group();
+  head.position.set(0, 1.05, -0.55);
+  body.add(head);
+  blob(head, 0.28, '#a9b58e', 0, 0, 0, 0.85, 1.15, 0.9);
+  blob(head, 0.13, '#e8e070', 0, 0.08, -0.2);
+  blob(head, 0.03, '#000000', 0, 0.08, -0.33, 0.5, 2.6, 1);
+  blob(head, 0.06, '#200508', 0, -0.17, -0.21, 0.6, 1.6, 0.5); // mouth
+  for (const s of [-1, 1]) {
+    mesh(new THREE.ConeGeometry(0.04, 0.55, 6), '#d8d2b0', s * 0.2, 0.42, 0, head).rotation.z = -s * 0.5;
+    mesh(new THREE.ConeGeometry(0.02, 0.14, 5), '#f4eccb', s * 0.04, -0.14, -0.26, head).rotation.z = s * 1.6;
+  }
+  const legs = [];
+  for (const s of [-1, 1]) for (let i = 0; i < 3; i++) {
+    const leg = new THREE.Group();
+    leg.position.set(s * 0.25, 0.75, -0.25 + i * 0.35);
+    g.add(leg);
+    mesh(new THREE.CylinderGeometry(0.05, 0.07, 0.6, 6), '#76855f', s * 0.25, 0.1, 0, leg).rotation.z = -s * 1.1;
+    mesh(new THREE.CylinderGeometry(0.02, 0.05, 0.95, 6), '#76855f', s * 0.6, -0.25, 0, leg).rotation.z = s * 0.3;
+    legs.push(leg);
+  }
+  const stars = new THREE.Group();
+  stars.position.y = 1.75;
+  for (let i = 0; i < 5; i++) mesh(new THREE.OctahedronGeometry(0.13), '#ffd600', Math.cos(i * 1.256) * 0.6, 0, Math.sin(i * 1.256) * 0.6, stars).material.emissive.set('#aa8800');
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 128;
+  const count = new THREE.Sprite(new THREE.SpriteMaterial({ map: new THREE.CanvasTexture(canvas), depthTest: false }));
+  count.position.y = 2.3;
+  count.scale.set(0.9, 0.9, 1);
+  g.add(stars, count);
+  g.userData = { body, head, legs, stars, count, canvas, shown: 0 };
+  g.visible = false;
+  scene.add(g);
+  return g;
+}
+let crawlerMesh;
+
+function punching(p) {
+  const c = state.crawler;
+  return !!c.victim && Math.hypot(c.x - p.x, c.z - p.z) < 3;
+}
+
+function updateCrawler(t, dt) {
+  crawlerMesh ||= createCrawler();
+  const c = state.crawler, u = crawlerMesh.userData;
+  crawlerMesh.visible = c.active;
+  if (!c.active) return;
+  crawlerMesh.position.lerp(new THREE.Vector3(c.x, 0, c.z), Math.min(1, dt * 15));
+  crawlerMesh.rotation.y = Math.atan2(-c.fx, -c.fz);
+  const dizzy = c.stun > 0 && !c.victim;
+  u.stars.visible = u.count.visible = dizzy;
+  u.stars.rotation.y = t * 4;
+  u.head.rotation.z = dizzy ? Math.sin(t * 6) * 0.5 : 0;
+  u.body.position.y = c.victim ? 0.25 + Math.random() * 0.1 : Math.abs(Math.sin(t * 12)) * 0.08;
+  u.body.rotation.x = c.victim ? 0.5 : 0;
+  u.legs.forEach((leg, i) => { leg.rotation.y = dizzy ? 0 : Math.sin(t * 16 + i * 2) * 0.35; });
+  const n = Math.ceil(c.stun);
+  if (dizzy && n !== u.shown) {
+    u.shown = n;
+    const x = u.canvas.getContext('2d');
+    x.clearRect(0, 0, 128, 128);
+    x.font = 'bold 100px sans-serif'; x.textAlign = 'center'; x.fillStyle = '#ffffff';
+    x.fillText(n, 64, 100);
+    u.count.material.map.needsUpdate = true;
+  }
+
+  // friends punching it
+  others.forEach((o) => {
+    if (!o.userData.holding || !punching(o.position)) return;
+    o.userData.arms.forEach((arm, i) => { arm.rotation.x = 1.4 + Math.max(0, Math.sin(t * 16 + i * Math.PI)) * 1.1; });
+  });
+  const mine = !me.down && !me.grabbed && !!keys.KeyE && punching(me);
+  punchIn -= dt;
+  if (mine && hands) {
+    hands.forEach((hand, i) => {
+      const s = i ? 1 : -1, jab = Math.max(0, Math.sin(t * 16 + i * Math.PI));
+      hand.position.set(s * (0.28 - jab * 0.18), -0.28 + jab * 0.1, -0.6 - jab * 0.55);
+      hand.rotation.set(0, 0, 0);
+    });
+    props.forEach((p) => { p.visible = false; });
+    if (punchIn <= 0) { beep(180, 0.12, 0.5, 'square'); punchIn = 0.2; }
+    $('hint').textContent = `PUNCH! ${Math.round((c.save / 3) * 100)}%`;
+  }
+  if (me.grabbed) $('hint').textContent = `GRABBED! A friend must punch it off (${Math.round((c.save / 3) * 100)}%)`;
+}
+
 // ---------- Death and spectating ----------
 let jumpSound, watch = 0, wasOver = null;
 const gore = [];
@@ -951,6 +1046,7 @@ function onState(s) {
       }
       me.down = p.down;
       me.hidden = p.hidden;
+      me.grabbed = p.grabbed;
       continue;
     }
     seen.add(p.id);
@@ -1034,6 +1130,18 @@ $('play').onclick = () => {
       src.start();
     }
     if (m.type === 'eaten' && me) devour(m);
+    if (m.type === 'grab' && me) {
+      const d = Math.hypot(m.x - me.x, m.z - me.z);
+      if (grabSound) play(grabSound, m.id === me.id ? 1 : Math.max(0.35, 1 - d / 60));
+      if (m.id === me.id) { // turn to face the thing on you
+        const c = state.crawler;
+        camera.rotation.set(-0.15, Math.atan2(me.x - c.x, me.z - c.z), 0);
+      }
+    }
+    if (m.type === 'screech' && me) {
+      const v = Math.max(0.05, 0.5 - Math.hypot(m.x - me.x, m.z - me.z) / 60);
+      for (const f of [1100, 1450]) beep(f, 0.6, v, 'sawtooth');
+    }
     if (m.type === 'squeak') beep(1400, 0.3, Math.max(0.02, 0.3 - Math.hypot(m.x - me.x, m.z - me.z) / 200), 'square');
     if (m.type === 'toast') {
       $('toast').textContent = m.text;
@@ -1102,7 +1210,7 @@ renderer.setAnimationLoop(() => {
     const r = (keys.KeyD ? 1 : 0) - (keys.KeyA ? 1 : 0) + stick.x;
     const run = keys.ShiftLeft && stamina > 0 && (f || r);
     stamina = Math.max(0, Math.min(1, stamina + dt * (run ? -0.35 : 0.15)));
-    if (!me.down && !(me.hidden >= 0)) {
+    if (!me.down && !me.grabbed && !(me.hidden >= 0)) {
       const step = ((run ? 6.5 : 4.2) * dt) / Math.max(1, Math.hypot(f, r));
       const a = camera.rotation.y;
       const x = me.x + (-Math.sin(a) * f + Math.cos(a) * r) * step;
@@ -1181,7 +1289,15 @@ renderer.setAnimationLoop(() => {
       ws.send(JSON.stringify({ type: 'move', x: me.x, z: me.z, ry: camera.rotation.y, holding: !!keys.KeyE }));
     }
   }
-  if (me && state) { updateGore(t, dt); spectate(); howl(dt); }
+  if (me && state) {
+    updateCrawler(t, dt);
+    // rage: the lamps turn red
+    lamps.forEach((l) => {
+      l.color.set(state.rage ? '#ff1a1a' : '#ffb45a');
+      if (state.rage) l.intensity = Math.min(l.intensity, 5);
+    });
+    updateGore(t, dt); spectate(); howl(dt);
+  }
   renderer.render(scene, camera);
 });
 </script>
