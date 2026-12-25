@@ -34,6 +34,7 @@
   #menu #full { background: transparent; border: 1px solid #7a1015; }
   @keyframes flicker { 0%, 92%, 96%, 100% { opacity: 1; } 94%, 98% { opacity: .25; } }
   @media (max-height: 500px) { #menu { gap: 6px; } #menu h1 { font-size: 36px; } }
+  #mic { position: fixed; right: 10px; top: 46px; padding: 6px 10px; font-size: 13px; background: #000a; color: #fff; }
 </style>
 <script type="importmap">{ "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js" } }</script>
 </head>
@@ -43,6 +44,7 @@
 <div id="quests"></div>
 <div id="toast"></div>
 <div id="banner"></div>
+<button id="mic">🎤 …</button>
 <button id="spec">Next player ▶</button>
 <div id="hint"></div>
 <div id="pad"><button data-key="ShiftLeft">Run</button><button data-key="KeyE">Use</button><button data-key="KeyF">Squeak</button><button id="hideBtn">Hide</button></div>
@@ -52,6 +54,7 @@
   <input id="name" maxlength="14" placeholder="Your name">
   <button id="play">Enter the house</button>
   <button id="full">⛶ Full screen</button>
+  <div>Allow the mic to talk with nearby friends. M mutes.</div>
   <div>Laptop: WASD, Shift, hold E, F.<br>Phone: drag left side to walk, right side to look.</div>
 </div>
 <script type="module">
@@ -746,6 +749,122 @@ const free = (x, z) => !blockers.some((o) => Math.hypot(o.x - x, o.z - z) < 1) &
 
 const spots = [];
 let seeYou;
+// ---------- Proximity voice chat ----------
+const TALK = 0.03, SHOUT = 0.15; // mic loudness levels, tune if needed
+const HEAR = 18; // how far friends can hear you
+const peers = new Map();
+let micStream = null, micReady = null, meter = null, muted = false, talkSent = 0;
+
+function askMic() {
+  audio.resume();
+  micReady ||= (navigator.mediaDevices?.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false } })
+    || Promise.reject(new Error('needs https'))).then((stream) => {
+    micStream = stream;
+    meter = audio.createAnalyser();
+    meter.fftSize = 512;
+    audio.createMediaStreamSource(stream).connect(meter);
+    $('mic').textContent = '🎤 Mic on';
+  }).catch(() => { $('mic').textContent = 'No mic (listening only)'; });
+}
+
+const signal = (to, data) => ws.send(JSON.stringify({ type: 'rtc', to, data }));
+
+function makePeer(id) {
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const peer = { pc, queue: [] };
+  peers.set(id, peer);
+  pc.onicecandidate = (e) => { if (e.candidate) signal(id, { ice: e.candidate }); };
+  pc.ontrack = (e) => {
+    const stream = e.streams[0] || new MediaStream([e.track]);
+    peer.el = new Audio(); // browsers need this before the sound can be processed
+    peer.el.muted = true;
+    peer.el.srcObject = stream;
+    peer.el.play().catch(() => {});
+    peer.gain = audio.createGain();
+    peer.gain.gain.value = 0;
+    peer.wall = audio.createBiquadFilter();
+    peer.pan = audio.createStereoPanner();
+    audio.createMediaStreamSource(stream).connect(peer.wall).connect(peer.gain).connect(peer.pan).connect(audio.destination);
+  };
+  return peer;
+}
+const addMic = (pc) => micStream?.getTracks().forEach((t) => pc.addTrack(t, micStream));
+
+async function voiceMessage(m) {
+  if (m.type === 'voice-left') {
+    peers.get(m.id)?.pc.close();
+    peers.get(m.id)?.gain?.disconnect();
+    return peers.delete(m.id);
+  }
+  if (m.type === 'voice-peer') { // I am new: I call the others
+    const { pc } = makePeer(m.id);
+    if (micStream) addMic(pc);
+    else pc.addTransceiver('audio', { direction: 'recvonly' });
+    await pc.setLocalDescription(await pc.createOffer());
+    return signal(m.id, { sdp: pc.localDescription });
+  }
+  const peer = peers.get(m.from) || makePeer(m.from), { pc } = peer;
+  if (m.data.ice) {
+    if (pc.remoteDescription) await pc.addIceCandidate(m.data.ice);
+    else peer.queue.push(m.data.ice);
+    return;
+  }
+  await pc.setRemoteDescription(m.data.sdp);
+  for (const ice of peer.queue.splice(0)) await pc.addIceCandidate(ice);
+  if (m.data.sdp.type === 'offer') {
+    addMic(pc);
+    await pc.setLocalDescription(await pc.createAnswer());
+    signal(m.from, { sdp: pc.localDescription });
+  }
+}
+
+function wallBetween(a, b) {
+  for (let i = 1; i < 12; i++) {
+    const x = a.x + (b.x - a.x) * i / 12, z = a.z + (b.z - a.z) * i / 12;
+    if (map[Math.round(z / cell)]?.[Math.round(x / cell)] === '#') return true;
+  }
+  return false;
+}
+
+function updateVoice(t) {
+  const ear = camera.position, yaw = camera.rotation.y; // ghosts hear from where they watch
+  for (const [id, peer] of peers) {
+    if (!peer.gain) continue;
+    const them = state.players.find((p) => p.id === id);
+    let volume = 0, side = 0, muffled = false;
+    if (them && state.over) volume = 1; // round over: everyone talks
+    else if (them && !(them.down && !me.down)) { // the living never hear the dead
+      const dx = them.x - ear.x, dz = them.z - ear.z, d = Math.hypot(dx, dz) || 1;
+      muffled = wallBetween(ear, them);
+      volume = them.down ? 1 : Math.max(0, 1 - d / HEAR) ** 1.3 * (muffled ? 0.4 : 1);
+      side = (dx * Math.cos(yaw) - dz * Math.sin(yaw)) / d * 0.8;
+    }
+    peer.gain.gain.setTargetAtTime(volume, audio.currentTime, 0.1);
+    peer.pan.pan.value = side;
+    peer.wall.frequency.value = muffled ? 800 : 20000;
+  }
+
+  // the monster hears you
+  if (!meter || muted) return;
+  const data = new Float32Array(meter.fftSize);
+  meter.getFloatTimeDomainData(data);
+  const level = Math.sqrt(data.reduce((sum, v) => sum + v * v, 0) / data.length);
+  if (level > TALK && !me.down && t - talkSent > 0.3 && ws.readyState === 1) {
+    talkSent = t;
+    ws.send(JSON.stringify({ type: 'talk', loud: level > SHOUT }));
+  }
+  $('mic').textContent = me.down ? '👻 Ghost chat' : level > SHOUT ? '📢 IT HEARD YOU' : level > TALK ? '🎤 …it listens' : '🎤 Mic on';
+}
+
+function toggleMic() {
+  if (!micStream) return;
+  muted = !muted;
+  micStream.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+  $('mic').textContent = muted ? '🔇 Muted' : '🎤 Mic on';
+}
+$('mic').addEventListener('pointerdown', toggleMic);
+addEventListener('keydown', (e) => { if (e.code === 'KeyM' && !e.repeat && document.activeElement !== $('name')) toggleMic(); });
+
 const zombieSounds = [];
 let zombieIn = 0, zombieNext = 0;
 
@@ -1094,6 +1213,7 @@ $('play').onclick = () => {
   jumpSound || fetch('assets/jumpscare.mp3').then((r) => r.arrayBuffer()).then((b) => audio.decodeAudioData(b))
     .then((b) => { jumpSound = b; }).catch(() => console.warn('jumpscare.mp3 did not load'));
   startMusic();
+  askMic();
   lock();
   $('menu').style.display = 'none';
   if (touch) $('pad').style.display = 'flex';
@@ -1108,6 +1228,7 @@ $('play').onclick = () => {
       makeHands(colorOf(m.id));
       camera.rotation.y = -Math.PI * 0.75;
       build(m);
+      micReady.then(() => ws.send(JSON.stringify({ type: 'voice' })));
     }
     if (m.type === 'state' && me) onState(m);
     if (m.type === 'teleport' && me) Object.assign(me, { x: m.x, z: m.z });
@@ -1129,6 +1250,7 @@ $('play').onclick = () => {
       src.connect(gain).connect(audio.destination);
       src.start();
     }
+    if (['voice-peer', 'voice-left', 'rtc'].includes(m.type)) voiceMessage(m).catch((err) => console.warn('voice', err));
     if (m.type === 'eaten' && me) devour(m);
     if (m.type === 'grab' && me) {
       const d = Math.hypot(m.x - me.x, m.z - me.z);
@@ -1298,6 +1420,7 @@ renderer.setAnimationLoop(() => {
     });
     updateGore(t, dt); spectate(); howl(dt);
   }
+  if (me && state) updateVoice(t);
   renderer.render(scene, camera);
 });
 </script>

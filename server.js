@@ -219,7 +219,7 @@ function moveMonster(dt, alive) {
 
   // hearing: squeaks carry everywhere, running and working on quests only nearby
   const heard = alive.filter((p) => !p.down && p.hidden < 0 &&
-    (p.noise > 0 || (p.running > 0 && dist(p, monster) < 20) || (p.holding && dist(p, monster) < 15)));
+    ((p.talk > 0 && dist(p, monster) < p.talkRange) || p.noise > 0 || (p.running > 0 && dist(p, monster) < 20) || (p.holding && dist(p, monster) < 15)));
   if (heard.length) {
     const t = heard.reduce((a, b) => (dist(a, monster) < dist(b, monster) ? a : b));
     monster.last = { x: t.x, z: t.z };
@@ -305,6 +305,7 @@ setInterval(() => {
     for (const p of alive) {
       p.noise = Math.max(0, p.noise - DT);
       p.running = Math.max(0, (p.running || 0) - DT);
+      p.talk = Math.max(0, (p.talk || 0) - DT);
       if (p.hidden < 0 && !monster.hunt && !(monster.eating > 0) && monster.sleep <= 0 && dist(p, monster) < 1.3) {
         kill(p);
       }
@@ -387,13 +388,29 @@ new WebSocketServer({ server }).on('connection', (ws) => {
       p.at = now;
     } else if (m.type === 'hide' && players.has(p.id)) {
       toggleHide(p);
+    } else if (m.type === 'voice' && players.has(p.id) && !p.voice) {
+      p.voice = true;
+      for (const o of players.values()) if (o !== p && o.voice) send(ws, { type: 'voice-peer', id: o.id });
+    } else if (m.type === 'rtc' && players.has(p.id)) {
+      const to = players.get(m.to);
+      if (to) send(to.ws, { type: 'rtc', from: p.id, data: m.data });
+    } else if (m.type === 'talk' && players.has(p.id) && !p.down) {
+      p.talk = 0.6;
+      p.talkRange = m.loud ? 30 : 12; // how far the monster hears you
+      if (p.hidden >= 0 && monster && dist(p, monster) < (m.loud ? 14 : 6)) {
+        monster.check = p.hidden; // he heard you inside your hiding spot
+        monster.last = null;
+      }
     } else if (m.type === 'squeak' && players.has(p.id) && Date.now() - p.lastSqueak > 2000) {
       p.lastSqueak = Date.now();
       p.noise = 4;
       broadcast({ type: 'squeak', x: p.x, z: p.z });
     }
   });
-  ws.on('close', () => players.delete(p.id));
+  ws.on('close', () => {
+    players.delete(p.id);
+    broadcast({ type: 'voice-left', id: p.id });
+  });
 });
 
 const PORT = process.env.PORT || 3000;
